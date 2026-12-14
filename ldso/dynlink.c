@@ -81,6 +81,8 @@ struct dso {
 	Elf_Symndx *hashtab;
 	uint32_t *ghashtab;
 	int16_t *versym;
+	Verdef *verdef;
+	Verneed *verneed;
 	char *strings;
 	struct dso *syms_next, *lazy_next;
 	size_t *lazy, lazy_cnt;
@@ -258,21 +260,57 @@ static uint32_t gnu_hash(const char *s0)
 	return h;
 }
 
-static Sym *sysv_lookup(const char *s, uint32_t h, struct dso *dso)
+static const char *get_version(struct dso *dso, size_t i)
+{
+	Verdef *def;
+	Verneed *need;
+	Vernaux *aux;
+	int j, ndx;
+	if (!dso->versym) return 0;
+	ndx = dso->versym[i] & 0x7fff;
+	for (def=dso->verdef; def; def=def->vd_next
+	     ? (void *)((char *)def + def->vd_next) : 0) {
+		if (!(def->vd_flags & VER_FLG_BASE)
+		    && (def->vd_ndx & 0x7fff) == ndx)
+			return dso->strings + ((Verdaux *)
+				((char *)def + def->vd_aux))->vda_name;
+	}
+	for (need=dso->verneed; need; need=need->vn_next
+	     ? (void *)((char *)need + need->vn_next) : 0) {
+		aux = (void *)((char *)need + need->vn_aux);
+		for (j=0; j<need->vn_cnt; j++) {
+			if ((aux->vna_other & 0x7fff) == ndx)
+				return dso->strings + aux->vna_name;
+			aux = (void *)((char *)aux + aux->vna_next);
+		}
+	}
+	return 0;
+}
+
+static int check_version(struct dso *dso, size_t i, const char *v)
+{
+	const char *dv;
+	if (!dso->versym) return 1;
+	if (v && (dv = get_version(dso, i)))
+		return !strcmp(v, dv);
+	return dso->versym[i] >= 0;
+}
+
+static Sym *sysv_lookup(const char *s, const char *v, uint32_t h, struct dso *dso)
 {
 	size_t i;
 	Sym *syms = dso->syms;
 	Elf_Symndx *hashtab = dso->hashtab;
 	char *strings = dso->strings;
 	for (i=hashtab[2+h%hashtab[0]]; i; i=hashtab[2+hashtab[0]+i]) {
-		if ((!dso->versym || dso->versym[i] >= 0)
-		    && (!strcmp(s, strings+syms[i].st_name)))
+		if (!strcmp(s, strings+syms[i].st_name)
+		    && check_version(dso, i, v))
 			return syms+i;
 	}
 	return 0;
 }
 
-static Sym *gnu_lookup(uint32_t h1, uint32_t *hashtab, struct dso *dso, const char *s)
+static Sym *gnu_lookup(uint32_t h1, uint32_t *hashtab, struct dso *dso, const char *s, const char *v)
 {
 	uint32_t nbuckets = hashtab[0];
 	uint32_t *buckets = hashtab + 4 + hashtab[2]*(sizeof(size_t)/4);
@@ -284,8 +322,9 @@ static Sym *gnu_lookup(uint32_t h1, uint32_t *hashtab, struct dso *dso, const ch
 
 	for (h1 |= 1; ; i++) {
 		uint32_t h2 = *hashval++;
-		if ((h1 == (h2|1)) && (!dso->versym || dso->versym[i] >= 0)
-		    && !strcmp(s, dso->strings + dso->syms[i].st_name))
+		if ((h1 == (h2|1))
+		    && !strcmp(s, dso->strings + dso->syms[i].st_name)
+		    && check_version(dso, i, v))
 			return dso->syms+i;
 		if (h2 & 1) break;
 	}
@@ -293,7 +332,7 @@ static Sym *gnu_lookup(uint32_t h1, uint32_t *hashtab, struct dso *dso, const ch
 	return 0;
 }
 
-static Sym *gnu_lookup_filtered(uint32_t h1, uint32_t *hashtab, struct dso *dso, const char *s, uint32_t fofs, size_t fmask)
+static Sym *gnu_lookup_filtered(uint32_t h1, uint32_t *hashtab, struct dso *dso, const char *s, const char *v, uint32_t fofs, size_t fmask)
 {
 	const size_t *bloomwords = (const void *)(hashtab+4);
 	size_t f = bloomwords[fofs & (hashtab[2]-1)];
@@ -302,7 +341,7 @@ static Sym *gnu_lookup_filtered(uint32_t h1, uint32_t *hashtab, struct dso *dso,
 	f >>= (h1 >> hashtab[3]) % (8 * sizeof f);
 	if (!(f & 1)) return 0;
 
-	return gnu_lookup(h1, hashtab, dso, s);
+	return gnu_lookup(h1, hashtab, dso, s, v);
 }
 
 #define OK_TYPES (1<<STT_NOTYPE | 1<<STT_OBJECT | 1<<STT_FUNC | 1<<STT_COMMON | 1<<STT_TLS)
@@ -315,7 +354,7 @@ static Sym *gnu_lookup_filtered(uint32_t h1, uint32_t *hashtab, struct dso *dso,
 #if defined(__GNUC__)
 __attribute__((always_inline))
 #endif
-static inline struct symdef find_sym2(struct dso *dso, const char *s, int need_def, int use_deps)
+static inline struct symdef find_sym2(struct dso *dso, const char *s, const char *v, int need_def, int use_deps)
 {
 	uint32_t h = 0, gh = gnu_hash(s), gho = gh / (8*sizeof(size_t)), *ght;
 	size_t ghm = 1ul << gh % (8*sizeof(size_t));
@@ -324,10 +363,10 @@ static inline struct symdef find_sym2(struct dso *dso, const char *s, int need_d
 	for (; dso; dso=use_deps ? *deps++ : dso->syms_next) {
 		Sym *sym;
 		if ((ght = dso->ghashtab)) {
-			sym = gnu_lookup_filtered(gh, ght, dso, s, gho, ghm);
+			sym = gnu_lookup_filtered(gh, ght, dso, s, v, gho, ghm);
 		} else {
 			if (!h) h = sysv_hash(s);
-			sym = sysv_lookup(s, h, dso);
+			sym = sysv_lookup(s, v, h, dso);
 		}
 		if (!sym) continue;
 		if (!sym->st_shndx)
@@ -348,7 +387,7 @@ static inline struct symdef find_sym2(struct dso *dso, const char *s, int need_d
 
 static struct symdef find_sym(struct dso *dso, const char *s, int need_def)
 {
-	return find_sym2(dso, s, need_def, 0);
+	return find_sym2(dso, s, 0, need_def, 0);
 }
 
 static struct symdef get_lfs64(const char *name)
@@ -432,7 +471,8 @@ static void do_relocs(struct dso *dso, size_t *rel, size_t rel_size, size_t stri
 			ctx = type==REL_COPY ? head->syms_next : head;
 			def = (sym->st_info>>4) == STB_LOCAL
 				? (struct symdef){ .dso = dso, .sym = sym }
-				: find_sym(ctx, name, type==REL_PLT);
+				: find_sym2(ctx, name, get_version(dso, sym_index),
+					type==REL_PLT, 0);
 			if (!def.sym) def = get_lfs64(name);
 			if (!def.sym && (sym->st_shndx != SHN_UNDEF
 			    || sym->st_info>>4 != STB_WEAK)) {
@@ -993,6 +1033,10 @@ static void decode_dyn(struct dso *p)
 		p->ghashtab = laddr(p, *dyn);
 	if (search_vec(p->dynv, dyn, DT_VERSYM))
 		p->versym = laddr(p, *dyn);
+	if (search_vec(p->dynv, dyn, DT_VERDEF))
+		p->verdef = laddr(p, *dyn);
+	if (search_vec(p->dynv, dyn, DT_VERNEED))
+		p->verneed = laddr(p, *dyn);
 }
 
 static size_t count_syms(struct dso *p)
@@ -2283,7 +2327,7 @@ static void *do_dlsym(struct dso *p, const char *s, void *ra)
 		return 0;
 	} else
 		use_deps = 1;
-	struct symdef def = find_sym2(p, s, 0, use_deps);
+	struct symdef def = find_sym2(p, s, 0, 0, use_deps);
 	if (!def.sym) {
 		error("Symbol not found: %s", s);
 		return 0;
