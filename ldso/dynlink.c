@@ -1453,11 +1453,48 @@ static void do_mips_relocs(struct dso *p, size_t *got)
 	}
 }
 
+static void check_verneed(struct dso *p)
+{
+	Verneed *need;
+	Vernaux *aux;
+	Verdef *def;
+	struct dso *q;
+	const char *file, *name;
+	int i;
+	for (need=p->verneed; need; need=need->vn_next
+	     ? (void *)((char *)need + need->vn_next) : 0) {
+		file = p->strings + need->vn_file;
+		for (q=head; q; q=q->next)
+			if (strchr(file, '/') ? !strcmp(file, q->name)
+			    : q->shortname && !strcmp(file, q->shortname))
+				break;
+		if (!q || !q->verdef) continue;
+		aux = (void *)((char *)need + need->vn_aux);
+		for (i=0; i<need->vn_cnt; i++) {
+			name = p->strings + aux->vna_name;
+			for (def=q->verdef; def; def=def->vd_next
+			     ? (void *)((char *)def + def->vd_next) : 0)
+				if (!(def->vd_flags & VER_FLG_BASE)
+				    && !strcmp(name, q->strings + ((Verdaux *)
+				       ((char *)def + def->vd_aux))->vda_name))
+					break;
+			if (!def && !(aux->vna_flags & VER_FLG_WEAK)) {
+				error("Error loading shared library %s: "
+					"version `%s' not found (required by %s)",
+					q->name, name, p->name);
+				if (runtime) longjmp(*rtld_fail, 1);
+			}
+			aux = (void *)((char *)aux + aux->vna_next);
+		}
+	}
+}
+
 static void reloc_all(struct dso *p)
 {
 	size_t dyn[DYN_CNT];
 	for (; p; p=p->next) {
 		if (p->relocated) continue;
+		check_verneed(p);
 		decode_vec(p->dynv, dyn, DYN_CNT);
 		if (NEED_MIPS_GOT_RELOCS)
 			do_mips_relocs(p, laddr(p, dyn[DT_PLTGOT]));
